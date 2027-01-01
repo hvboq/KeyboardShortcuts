@@ -103,10 +103,14 @@ final class LocalEventMonitor {
 
 
 final class RunLoopLocalEventMonitor {
+	private final class State {
+		var isStarted = false
+	}
+
 	private let runLoopMode: RunLoop.Mode
 	private let callback: (NSEvent) -> NSEvent?
 	private let observer: CFRunLoopObserver
-	private var isStarted = false
+	private let state = State()
 
 	init(
 		events: NSEvent.EventTypeMask,
@@ -115,16 +119,19 @@ final class RunLoopLocalEventMonitor {
 	) {
 		self.runLoopMode = runLoopMode
 		self.callback = callback
-		var pendingEvents = [NSEvent]()
+		let state = state
 
-		self.observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeSources.rawValue, true, 0) { _, _ in
+		// Observe both `.beforeSources` and `.exit`: when `NSMenu` calls `nextEvent`, an event queued by a timer, the window server, or while `onKeyDown` is running can arrive after `.beforeSources` and would otherwise be returned straight to the menu on run-loop exit without another `.beforeSources` pass.
+		let activities: CFRunLoopActivity = [.beforeSources, .exit]
+		self.observer = CFRunLoopObserverCreateWithHandler(nil, activities.rawValue, true, 0) { _, _ in
 			// Peek the head of the queue without dequeuing, and only pull an event when the head is one we handle.
 			// While a menu is tracking, the queue is a flood of mouse-moved events. Asking `nextEvent(matching: keyMask, dequeue: true)` to return the key events forces AppKit to scan and drain that whole flood out of the window-server port on every run-loop iteration, which starves the menu's own event tracking and makes the highlight lag badly. Peeking the head stops the moment a mouse-moved event is in front, so the menu keeps consuming its events undisturbed, while any key event that reaches the head is still handled.
 			// Trade-off: a key event queued behind mouse-moved events is handled on a later pass, once the menu drains the events ahead of it. In practice the pointer is still while a shortcut is pressed, so the flood clears and the key surfaces within a pass or two.
-			pendingEvents.removeAll(keepingCapacity: true)
+			var pendingEvents = [NSEvent]()
 
 			// Collect the leading run of handled events, then re-post the unconsumed ones after the loop. Re-posting inside the loop would send an unconsumed event back to the head and immediately re-peek it, spinning forever.
 			while
+				state.isStarted,
 				// Only the peek (`dequeue: false`) is cheap. Guard on the head's type first so we dequeue nothing while a mouse-moved event is in front.
 				let head = NSApp.nextEvent(matching: .any, until: nil, inMode: runLoopMode, dequeue: false),
 				events.contains(NSEvent.EventTypeMask(rawValue: 1 << head.type.rawValue)),
@@ -150,21 +157,21 @@ final class RunLoopLocalEventMonitor {
 
 	@discardableResult
 	func start() -> Self {
-		guard !isStarted else {
+		guard !state.isStarted else {
 			return self
 		}
 
-		isStarted = true
+		state.isStarted = true
 		CFRunLoopAddObserver(RunLoop.current.getCFRunLoop(), observer, CFRunLoopMode(runLoopMode.rawValue as CFString))
 		return self
 	}
 
 	func stop() {
-		guard isStarted else {
+		guard state.isStarted else {
 			return
 		}
 
-		isStarted = false
+		state.isStarted = false
 		CFRunLoopRemoveObserver(RunLoop.current.getCFRunLoop(), observer, CFRunLoopMode(runLoopMode.rawValue as CFString))
 	}
 }
