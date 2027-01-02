@@ -68,7 +68,7 @@ eventMonitor = LocalEventMonitor(events: [.leftMouseDown, .rightMouseDown]) { ev
 */
 final class LocalEventMonitor {
 	private let events: NSEvent.EventTypeMask
-	private let callback: (NSEvent) -> NSEvent?
+	let callback: (NSEvent) -> NSEvent?
 	// Must be strong. The object returned by `addLocalMonitorForEvents` is owned by the caller and must be kept alive until it's passed to `removeMonitor`. It used to be weak, which worked only because AppKit happened to retain it internally. On some macOS 26/27 builds it was deallocated as soon as the autorelease pool drained, so the monitor silently stopped receiving events and `stop()` never removed it.
 	private var monitor: AnyObject?
 
@@ -103,45 +103,52 @@ final class LocalEventMonitor {
 
 
 final class RunLoopLocalEventMonitor {
+	private let events: NSEvent.EventTypeMask
 	private let runLoopMode: RunLoop.Mode
 	private let callback: (NSEvent) -> NSEvent?
-	private let observer: CFRunLoopObserver
 	private var isStarted = false
+
+	// Observe both `.beforeSources` and `.exit`: menu tracking calls `nextEvent` which runs the run loop with `returnAfterSourceHandled`, so `.exit` catches key events queued by a timer or source during that pass before `nextEvent` returns them directly to the menu.
+	private lazy var observer: CFRunLoopObserver = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeSources.rawValue | CFRunLoopActivity.exit.rawValue, true, 0) { [weak self] _, _ in
+		guard let self else {
+			return
+		}
+
+		// Peek the head of the queue without dequeuing, and only pull an event when the head is one we handle.
+		// While a menu is tracking, the queue is a flood of mouse-moved events. Asking `nextEvent(matching: keyMask, dequeue: true)` to return the key events forces AppKit to scan and drain that whole flood out of the window-server port on every run-loop iteration, which starves the menu's own event tracking and makes the highlight lag badly. Peeking the head stops the moment a mouse-moved event is in front, so the menu keeps consuming its events undisturbed, while any key event that reaches the head is still handled.
+		// Trade-off: a key event queued behind mouse-moved events is handled on a later pass, once the menu drains the events ahead of it. In practice the pointer is still while a shortcut is pressed, so the flood clears and the key surfaces within a pass or two.
+		// Local per invocation so a nested run loop inside `callback` cannot clobber the outer pass's unconsumed events.
+		var pendingEvents = [NSEvent]()
+
+		// Collect the leading run of handled events, then re-post the unconsumed ones after the loop. Re-posting inside the loop would send an unconsumed event back to the head and immediately re-peek it, spinning forever.
+		while
+			isStarted,
+			// Only the peek (`dequeue: false`) is cheap. Guard on the head's type first so we dequeue nothing while a mouse-moved event is in front.
+			let head = NSApp.nextEvent(matching: .any, until: nil, inMode: runLoopMode, dequeue: false),
+			events.contains(NSEvent.EventTypeMask(rawValue: 1 << head.type.rawValue)),
+			// The head matches, so this dequeues that same event.
+			let event = NSApp.nextEvent(matching: events, until: nil, inMode: runLoopMode, dequeue: true)
+		{
+			// The callback returns `nil` when it consumes the event (a matching shortcut), otherwise the event to re-post for normal handling.
+			if let handledEvent = callback(event) {
+				pendingEvents.append(handledEvent)
+			}
+		}
+
+		// Restore unconsumed events ahead of the untouched queue, preserving their original order.
+		for eventToRepost in pendingEvents.reversed() {
+			NSApp.postEvent(eventToRepost, atStart: true)
+		}
+	}
 
 	init(
 		events: NSEvent.EventTypeMask,
 		runLoopMode: RunLoop.Mode,
 		callback: @escaping (NSEvent) -> NSEvent?
 	) {
+		self.events = events
 		self.runLoopMode = runLoopMode
 		self.callback = callback
-		var pendingEvents = [NSEvent]()
-
-		self.observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeSources.rawValue, true, 0) { _, _ in
-			// Peek the head of the queue without dequeuing, and only pull an event when the head is one we handle.
-			// While a menu is tracking, the queue is a flood of mouse-moved events. Asking `nextEvent(matching: keyMask, dequeue: true)` to return the key events forces AppKit to scan and drain that whole flood out of the window-server port on every run-loop iteration, which starves the menu's own event tracking and makes the highlight lag badly. Peeking the head stops the moment a mouse-moved event is in front, so the menu keeps consuming its events undisturbed, while any key event that reaches the head is still handled.
-			// Trade-off: a key event queued behind mouse-moved events is handled on a later pass, once the menu drains the events ahead of it. In practice the pointer is still while a shortcut is pressed, so the flood clears and the key surfaces within a pass or two.
-			pendingEvents.removeAll(keepingCapacity: true)
-
-			// Collect the leading run of handled events, then re-post the unconsumed ones after the loop. Re-posting inside the loop would send an unconsumed event back to the head and immediately re-peek it, spinning forever.
-			while
-				// Only the peek (`dequeue: false`) is cheap. Guard on the head's type first so we dequeue nothing while a mouse-moved event is in front.
-				let head = NSApp.nextEvent(matching: .any, until: nil, inMode: runLoopMode, dequeue: false),
-				events.contains(NSEvent.EventTypeMask(rawValue: 1 << head.type.rawValue)),
-				// The head matches, so this dequeues that same event.
-				let event = NSApp.nextEvent(matching: events, until: nil, inMode: runLoopMode, dequeue: true)
-			{
-				// The callback returns `nil` when it consumes the event (a matching shortcut), otherwise the event to re-post for normal handling.
-				if let handledEvent = callback(event) {
-					pendingEvents.append(handledEvent)
-				}
-			}
-
-			// Restore unconsumed events ahead of the untouched queue, preserving their original order.
-			for eventToRepost in pendingEvents.reversed() {
-				NSApp.postEvent(eventToRepost, atStart: true)
-			}
-		}
 	}
 
 	isolated deinit {

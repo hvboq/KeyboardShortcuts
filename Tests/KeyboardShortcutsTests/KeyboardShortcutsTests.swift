@@ -1723,6 +1723,336 @@ struct KeyboardShortcutsTests {
 		#expect(NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .eventTracking, dequeue: true) == nil)
 	}
 
+	private static func drainEventTrackingQueue() {
+		while NSApp.nextEvent(matching: .any, until: nil, inMode: .eventTracking, dequeue: true) != nil {}
+	}
+
+	private static func makeKeyEvent(
+		type: NSEvent.EventType,
+		keyCode: Int,
+		modifiers: NSEvent.ModifierFlags,
+		characters: String = "",
+		windowNumber: Int = 0
+	) throws -> NSEvent {
+		try #require(NSEvent.keyEvent(
+			with: type,
+			location: .zero,
+			modifierFlags: modifiers,
+			timestamp: ProcessInfo.processInfo.systemUptime,
+			windowNumber: windowNumber,
+			context: nil,
+			characters: characters,
+			charactersIgnoringModifiers: characters,
+			isARepeat: false,
+			keyCode: UInt16(keyCode)
+		))
+	}
+
+	/**
+	Runs `.eventTracking` with `returnAfterSourceHandled: true` and executes `action` from `.afterWaiting` (after `.beforeSources` has already completed for that pass).
+	*/
+	private static func runEventTrackingExitPass(perform action: @escaping () -> Void) -> Bool {
+		let mode = CFRunLoopMode(RunLoop.Mode.eventTracking.rawValue as CFString)
+		let runLoop = RunLoop.current.getCFRunLoop()
+		var didPerform = false
+		var lastResult = CFRunLoopRunResult.timedOut
+
+		let afterWaitingObserver = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.afterWaiting.rawValue, false, 0) { _, _ in
+			didPerform = true
+			action()
+		}!
+		let wakeTimer = CFRunLoopTimerCreateWithHandler(nil, CFAbsoluteTimeGetCurrent() + 0.01, 0, 0, 0) { _ in }!
+
+		CFRunLoopAddObserver(runLoop, afterWaitingObserver, mode)
+		CFRunLoopAddTimer(runLoop, wakeTimer, mode)
+		defer {
+			CFRunLoopRemoveTimer(runLoop, wakeTimer, mode)
+			CFRunLoopTimerInvalidate(wakeTimer)
+			CFRunLoopRemoveObserver(runLoop, afterWaitingObserver, mode)
+		}
+
+		let deadline = CFAbsoluteTimeGetCurrent() + 0.2
+		while !didPerform, CFAbsoluteTimeGetCurrent() < deadline {
+			lastResult = CFRunLoopRunInMode(mode, 0.05, true)
+		}
+
+		// Returns `true` when the single pass exited immediately after `.afterWaiting` (`.handledSource` in standalone apps; `.stopped` inside `swiftpm-testing-helper` on macOS 27.3).
+		return didPerform && (lastResult == .handledSource || lastResult == .stopped)
+	}
+
+	private static func withMenuOpenShortcut(
+		shortcut: KeyboardShortcuts.Shortcut = .init(.f18, modifiers: [.command, .option, .shift, .control]),
+		onKeyDown: @escaping () -> Void = {},
+		onKeyUp: @escaping () -> Void = {},
+		body: () throws -> Void
+	) rethrows {
+		// Warm up the event system, as the first `nextEvent` call in a process returns `nil` even when an event is queued.
+		_ = NSApplication.shared.nextEvent(matching: .any, until: nil, inMode: .eventTracking, dequeue: false)
+		Self.drainEventTrackingQueue()
+
+		let wasEnabled = KeyboardShortcuts.isEnabled
+		let wasPaused = KeyboardShortcuts.isPaused
+		let name = KeyboardShortcuts.Name("menuOpenKeyEvent-\(UUID().uuidString)")
+
+		KeyboardShortcuts.isEnabled = true
+		KeyboardShortcuts.isPaused = false
+		NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: nil)
+		#expect(Self.hotKeyCenterIsInNormalMode())
+
+		KeyboardShortcuts.setShortcut(shortcut, for: name)
+		KeyboardShortcuts.onKeyDown(for: name, action: onKeyDown)
+		KeyboardShortcuts.onKeyUp(for: name, action: onKeyUp)
+		#expect(KeyboardShortcuts.isEnabled(for: name))
+
+		defer {
+			NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: nil)
+			KeyboardShortcuts.removeHandler(for: name)
+			KeyboardShortcuts.setShortcut(nil, for: name)
+			KeyboardShortcuts.isPaused = wasPaused
+			KeyboardShortcuts.isEnabled = wasEnabled
+			Self.drainEventTrackingQueue()
+			#expect(Self.hotKeyCenterIsInNormalMode() || !wasEnabled || wasPaused)
+		}
+
+		NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: nil)
+		#expect(Self.hotKeyCenterIsInMenuOpenMode())
+
+		try body()
+	}
+
+	@Test
+	func `run-loop event monitor handles key events queued before run-loop exit`() throws {
+		// Warm up the event system, as the first `nextEvent` call in a process returns `nil` even when an event is queued.
+		_ = NSApplication.shared.nextEvent(matching: .any, until: nil, inMode: .eventTracking, dequeue: false)
+		Self.drainEventTrackingQueue()
+
+		let keyDown = try Self.makeKeyEvent(type: .keyDown, keyCode: kVK_ANSI_V, modifiers: [.command, .option], characters: "v")
+		let keyUp = try Self.makeKeyEvent(type: .keyUp, keyCode: kVK_ANSI_V, modifiers: [.command, .option], characters: "v")
+		var handledEventTypes = [NSEvent.EventType]()
+
+		let monitor = RunLoopLocalEventMonitor(events: [.keyDown, .keyUp], runLoopMode: .eventTracking) { event in
+			handledEventTypes.append(event.type)
+			return nil
+		}
+		monitor.start()
+		defer {
+			monitor.stop()
+			Self.drainEventTrackingQueue()
+		}
+
+		let exitedAfterSource = Self.runEventTrackingExitPass {
+			NSApp.postEvent(keyDown, atStart: false)
+			NSApp.postEvent(keyUp, atStart: false)
+		}
+
+		#expect(exitedAfterSource)
+		#expect(handledEventTypes == [.keyDown, .keyUp])
+		#expect(NSApp.nextEvent(matching: [.keyDown, .keyUp], until: nil, inMode: .eventTracking, dequeue: true) == nil)
+	}
+
+	@Test
+	func `run-loop event monitor preserves outer pending events during nested run-loop pass`() throws {
+		// Warm up the event system, as the first `nextEvent` call in a process returns `nil` even when an event is queued.
+		_ = NSApplication.shared.nextEvent(matching: .any, until: nil, inMode: .eventTracking, dequeue: false)
+		Self.drainEventTrackingQueue()
+
+		let firstKey = try Self.makeKeyEvent(type: .keyDown, keyCode: kVK_ANSI_A, modifiers: [], characters: "a")
+		let secondKey = try Self.makeKeyEvent(type: .keyDown, keyCode: kVK_ANSI_B, modifiers: [], characters: "b")
+		let nestedKey = try Self.makeKeyEvent(type: .keyDown, keyCode: kVK_ANSI_C, modifiers: [], characters: "c")
+		var didRunNestedPass = false
+		var consumedNestedKey = false
+
+		let monitor = RunLoopLocalEventMonitor(events: [.keyDown], runLoopMode: .eventTracking) { event in
+			if event.keyCode == UInt16(kVK_ANSI_C) {
+				consumedNestedKey = true
+				return nil
+			}
+
+			if event.keyCode == UInt16(kVK_ANSI_B), !didRunNestedPass {
+				didRunNestedPass = true
+				_ = Self.runEventTrackingExitPass {
+					NSApp.postEvent(nestedKey, atStart: true)
+				}
+			}
+
+			return event
+		}
+		monitor.start()
+		defer {
+			monitor.stop()
+			Self.drainEventTrackingQueue()
+		}
+
+		NSApp.postEvent(secondKey, atStart: true)
+		NSApp.postEvent(firstKey, atStart: true)
+
+		_ = Self.runEventTrackingExitPass {}
+		monitor.stop()
+
+		#expect(didRunNestedPass)
+		#expect(consumedNestedKey)
+
+		let remainingFirst = NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .eventTracking, dequeue: true)
+		let remainingSecond = NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .eventTracking, dequeue: true)
+		#expect(remainingFirst?.keyCode == UInt16(kVK_ANSI_A))
+		#expect(remainingSecond?.keyCode == UInt16(kVK_ANSI_B))
+	}
+
+	@Test
+	func `run-loop event monitor stops draining remaining events when stopped inside callback`() throws {
+		// Warm up the event system, as the first `nextEvent` call in a process returns `nil` even when an event is queued.
+		_ = NSApplication.shared.nextEvent(matching: .any, until: nil, inMode: .eventTracking, dequeue: false)
+		Self.drainEventTrackingQueue()
+
+		let firstKey = try Self.makeKeyEvent(type: .keyDown, keyCode: kVK_ANSI_A, modifiers: [], characters: "a")
+		let secondKey = try Self.makeKeyEvent(type: .keyDown, keyCode: kVK_ANSI_B, modifiers: [], characters: "b")
+		let thirdKey = try Self.makeKeyEvent(type: .keyDown, keyCode: kVK_ANSI_C, modifiers: [], characters: "c")
+		var handledKeyCodes = [UInt16]()
+		var monitor: RunLoopLocalEventMonitor?
+
+		monitor = RunLoopLocalEventMonitor(events: [.keyDown], runLoopMode: .eventTracking) { event in
+			handledKeyCodes.append(event.keyCode)
+
+			if event.keyCode == UInt16(kVK_ANSI_B) {
+				monitor?.stop()
+				return nil
+			}
+
+			return event
+		}
+		monitor?.start()
+		defer {
+			monitor?.stop()
+			Self.drainEventTrackingQueue()
+		}
+
+		NSApp.postEvent(thirdKey, atStart: true)
+		NSApp.postEvent(secondKey, atStart: true)
+		NSApp.postEvent(firstKey, atStart: true)
+
+		_ = Self.runEventTrackingExitPass {}
+
+		#expect(handledKeyCodes == [UInt16(kVK_ANSI_A), UInt16(kVK_ANSI_B)])
+
+		// Unconsumed `firstKey` is still restored ahead of the untouched `thirdKey`.
+		let remainingFirst = NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .eventTracking, dequeue: true)
+		let remainingSecond = NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .eventTracking, dequeue: true)
+		#expect(remainingFirst?.keyCode == UInt16(kVK_ANSI_A))
+		#expect(remainingSecond?.keyCode == UInt16(kVK_ANSI_C))
+	}
+
+	@Test
+	func `menu-open shortcut consumes queued key pair without duplicate firing`() throws {
+		let shortcut = KeyboardShortcuts.Shortcut(.f18, modifiers: [.command, .option, .shift, .control])
+		let modifiers: NSEvent.ModifierFlags = [.command, .option, .shift, .control]
+		let keyDown = try Self.makeKeyEvent(type: .keyDown, keyCode: shortcut.carbonKeyCode, modifiers: modifiers)
+		let keyUp = try Self.makeKeyEvent(type: .keyUp, keyCode: shortcut.carbonKeyCode, modifiers: modifiers)
+		var keyDownCount = 0
+		var keyUpCount = 0
+
+		Self.withMenuOpenShortcut(
+			shortcut: shortcut,
+			onKeyDown: { keyDownCount += 1 },
+			onKeyUp: { keyUpCount += 1 }
+		) {
+			let exitedAfterSource = Self.runEventTrackingExitPass {
+				NSApp.postEvent(keyDown, atStart: false)
+				NSApp.postEvent(keyUp, atStart: false)
+			}
+
+			#expect(exitedAfterSource)
+			#expect(NSApp.nextEvent(matching: [.keyDown, .keyUp], until: nil, inMode: .eventTracking, dequeue: true) == nil)
+		}
+
+		#expect(keyDownCount == 1)
+		#expect(keyUpCount == 1)
+	}
+
+	@Test
+	func `menu-open shortcut handles key up queued during onKeyDown`() throws {
+		let shortcut = KeyboardShortcuts.Shortcut(.f18, modifiers: [.command, .option, .shift, .control])
+		let modifiers: NSEvent.ModifierFlags = [.command, .option, .shift, .control]
+		let keyDown = try Self.makeKeyEvent(type: .keyDown, keyCode: shortcut.carbonKeyCode, modifiers: modifiers)
+		let keyUp = try Self.makeKeyEvent(type: .keyUp, keyCode: shortcut.carbonKeyCode, modifiers: modifiers)
+		var keyDownCount = 0
+		var keyUpCount = 0
+
+		Self.withMenuOpenShortcut(
+			shortcut: shortcut,
+			onKeyDown: {
+				keyDownCount += 1
+				NSApp.postEvent(keyUp, atStart: false)
+			},
+			onKeyUp: { keyUpCount += 1 }
+		) {
+			let exitedAfterSource = Self.runEventTrackingExitPass {
+				NSApp.postEvent(keyDown, atStart: false)
+			}
+
+			#expect(exitedAfterSource)
+			#expect(NSApp.nextEvent(matching: [.keyDown, .keyUp], until: nil, inMode: .eventTracking, dequeue: true) == nil)
+		}
+
+		#expect(keyDownCount == 1)
+		#expect(keyUpCount == 1)
+	}
+
+	@Test
+	func `menu-open shortcut passes through unrelated keys`() throws {
+		let keyDown = try Self.makeKeyEvent(type: .keyDown, keyCode: kVK_ANSI_A, modifiers: [.command, .option], characters: "a")
+		let keyUp = try Self.makeKeyEvent(type: .keyUp, keyCode: kVK_ANSI_A, modifiers: [.command, .option], characters: "a")
+		var keyDownCount = 0
+		var keyUpCount = 0
+
+		Self.withMenuOpenShortcut(
+			onKeyDown: { keyDownCount += 1 },
+			onKeyUp: { keyUpCount += 1 }
+		) {
+			let exitedAfterSource = Self.runEventTrackingExitPass {
+				NSApp.postEvent(keyDown, atStart: false)
+				NSApp.postEvent(keyUp, atStart: false)
+			}
+
+			#expect(exitedAfterSource)
+			let remainingFirst = NSApp.nextEvent(matching: [.keyDown, .keyUp], until: nil, inMode: .eventTracking, dequeue: true)
+			let remainingSecond = NSApp.nextEvent(matching: [.keyDown, .keyUp], until: nil, inMode: .eventTracking, dequeue: true)
+			#expect(remainingFirst?.type == .keyDown)
+			#expect(remainingFirst?.keyCode == UInt16(kVK_ANSI_A))
+			#expect(remainingSecond?.type == .keyUp)
+			#expect(remainingSecond?.keyCode == UInt16(kVK_ANSI_A))
+		}
+
+		#expect(keyDownCount == 0)
+		#expect(keyUpCount == 0)
+	}
+
+	@Test
+	func `menu-open AppKit monitor consumes matching keys and passes through unrelated keys`() throws {
+		let shortcut = KeyboardShortcuts.Shortcut(.f18, modifiers: [.command, .option, .shift, .control])
+		let matchingModifiers: NSEvent.ModifierFlags = [.command, .option, .shift, .control]
+		let matchingKeyDown = try Self.makeKeyEvent(type: .keyDown, keyCode: shortcut.carbonKeyCode, modifiers: matchingModifiers)
+		let matchingKeyUp = try Self.makeKeyEvent(type: .keyUp, keyCode: shortcut.carbonKeyCode, modifiers: matchingModifiers)
+		let unrelatedKeyDown = try Self.makeKeyEvent(type: .keyDown, keyCode: kVK_ANSI_A, modifiers: [.command, .option], characters: "a")
+		let unrelatedKeyUp = try Self.makeKeyEvent(type: .keyUp, keyCode: kVK_ANSI_A, modifiers: [.command, .option], characters: "a")
+		var keyDownCount = 0
+		var keyUpCount = 0
+
+		Self.withMenuOpenShortcut(
+			shortcut: shortcut,
+			onKeyDown: { keyDownCount += 1 },
+			onKeyUp: { keyUpCount += 1 }
+		) {
+			let callback = HotKeyCenter.shared.appKitKeyEventMonitor.callback
+			#expect(callback(matchingKeyDown) == nil)
+			#expect(callback(matchingKeyUp) == nil)
+			#expect(callback(unrelatedKeyDown) === unrelatedKeyDown)
+			#expect(callback(unrelatedKeyUp) === unrelatedKeyUp)
+		}
+
+		#expect(keyDownCount == 1)
+		#expect(keyUpCount == 1)
+	}
+
 	@Test("Repeated raw key down events are ignored")
 	func testRepeatedRawKeyDownEventsAreIgnored() {
 		let shortcut = KeyboardShortcuts.Shortcut(.f17, modifiers: [.command, .option, .shift, .control])
