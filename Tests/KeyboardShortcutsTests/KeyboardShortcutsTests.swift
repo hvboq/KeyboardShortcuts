@@ -1723,6 +1723,103 @@ struct KeyboardShortcutsTests {
 		#expect(NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .eventTracking, dequeue: true) == nil)
 	}
 
+	@Test
+	func `run-loop event monitor intercepts key event queued during a run-loop pass`() {
+		// Warm up and drain any unrelated queued events.
+		while NSApplication.shared.nextEvent(matching: .any, until: nil, inMode: .eventTracking, dequeue: true) != nil {}
+
+		var handledKeyCodes = [UInt16]()
+		var didPostKeyEvent = false
+
+		let monitor = RunLoopLocalEventMonitor(events: [.keyDown], runLoopMode: .eventTracking) { event in
+			handledKeyCodes.append(event.keyCode)
+			return nil
+		}
+
+		monitor.start()
+		defer {
+			monitor.stop()
+			while NSApp.nextEvent(matching: .keyDown, until: nil, inMode: .eventTracking, dequeue: true) != nil {}
+		}
+
+		// Queue the key event from a timer during the same `.eventTracking` pass that `nextEvent` runs.
+		let timer = Timer(timeInterval: 0.01, repeats: false) { _ in
+			MainActor.assumeIsolated {
+				didPostKeyEvent = true
+				if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: UInt16(kVK_ANSI_A)) {
+					NSApp.postEvent(event, atStart: false)
+				}
+			}
+		}
+		RunLoop.current.add(timer, forMode: .eventTracking)
+		defer {
+			timer.invalidate()
+		}
+
+		let deadline = Date(timeIntervalSinceNow: 0.2)
+		var returnedKeyDown = false
+		while !didPostKeyEvent, Date() < deadline {
+			if let returnedEvent = NSApp.nextEvent(matching: .any, until: deadline, inMode: .eventTracking, dequeue: true), returnedEvent.type == .keyDown {
+				returnedKeyDown = true
+			}
+		}
+
+		#expect(didPostKeyEvent)
+		#expect(handledKeyCodes == [UInt16(kVK_ANSI_A)])
+		#expect(!returnedKeyDown)
+	}
+
+	@Test
+	func `menu-open mode consumes matched shortcut once and passes unrelated keys through`() throws {
+		while NSApplication.shared.nextEvent(matching: .any, until: nil, inMode: .eventTracking, dequeue: true) != nil {}
+
+		let shortcut = KeyboardShortcuts.Shortcut(.f17, modifiers: [.command, .option, .shift, .control])
+		var keyDownCount = 0
+		var keyUpCount = 0
+
+		let hotKey = HotKey(
+			carbonKeyCode: shortcut.carbonKeyCode,
+			carbonModifiers: shortcut.carbonModifiers,
+			onKeyDown: {
+				keyDownCount += 1
+			},
+			onKeyUp: {
+				keyUpCount += 1
+			}
+		)
+		#expect(hotKey != nil)
+
+		NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: nil)
+		defer {
+			NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: nil)
+			while NSApp.nextEvent(matching: .any, until: nil, inMode: .eventTracking, dequeue: true) != nil {}
+		}
+
+		#expect(Self.hotKeyCenterIsInMenuOpenMode())
+
+		let matchedKeyDown = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .option, .shift, .control], timestamp: 1, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(kVK_F17)))
+		let matchedKeyUp = try #require(NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [.command, .option, .shift, .control], timestamp: 2, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(kVK_F17)))
+		let unrelatedKeyDown = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 3, windowNumber: 0, context: nil, characters: "b", charactersIgnoringModifiers: "b", isARepeat: false, keyCode: UInt16(kVK_ANSI_B)))
+
+		NSApp.postEvent(matchedKeyDown, atStart: false)
+		NSApp.postEvent(matchedKeyUp, atStart: false)
+		NSApp.postEvent(unrelatedKeyDown, atStart: false)
+
+		// Run multiple `.eventTracking` passes: a consumed shortcut must never be re-posted and handled again.
+		_ = NSApp.nextEvent(matching: .applicationDefined, until: Date(timeIntervalSinceNow: 0.05), inMode: .eventTracking, dequeue: true)
+		_ = NSApp.nextEvent(matching: .applicationDefined, until: Date(timeIntervalSinceNow: 0.05), inMode: .eventTracking, dequeue: true)
+
+		#expect(keyDownCount == 1)
+		#expect(keyUpCount == 1)
+
+		let remainingEvent = NSApp.nextEvent(matching: [.keyDown, .keyUp], until: nil, inMode: .eventTracking, dequeue: true)
+		#expect(remainingEvent?.type == .keyDown)
+		#expect(remainingEvent?.keyCode == UInt16(kVK_ANSI_B))
+		#expect(NSApp.nextEvent(matching: [.keyDown, .keyUp], until: nil, inMode: .eventTracking, dequeue: true) == nil)
+
+		_ = hotKey
+	}
+
 	@Test("Repeated raw key down events are ignored")
 	func testRepeatedRawKeyDownEventsAreIgnored() {
 		let shortcut = KeyboardShortcuts.Shortcut(.f17, modifiers: [.command, .option, .shift, .control])
